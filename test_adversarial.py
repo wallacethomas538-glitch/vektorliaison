@@ -36,6 +36,7 @@ from vektorliaison import (
     RegisteredAdapter,
     TrustedAdapterRegistry,
     enforce_branch_safety,
+    verify_git_branch_exists,
     LocalEchoProviderAdapter,
     PolicyViolationError,
     PromptBudgetError,
@@ -773,9 +774,11 @@ class TestAdversarialRemediation(unittest.TestCase):
 
         tid = self.db.create_thread("V2 ext bypass")
         th = sha256_hex("target:ext")
+        fake_ext = FakeExternal()
+        self.db.adapter_registry.register("fake_ext", fake_ext, is_external=True)
         with self.assertRaises(ApprovalError):
             self.db.execute_gated_action(
-                tid, "PUSH", th, token_id=None, adapter=FakeExternal(), allow_external=True, branch_name="feat/ext"
+                tid, "PUSH", th, token_id=None, adapter=fake_ext, allow_external=True, branch_name="feat/ext"
             )
 
     def test_v2_14_delete_targeting_main_rejected(self) -> None:
@@ -1508,6 +1511,143 @@ class TestAdversarialRemediation(unittest.TestCase):
         # Valid canonical JSON still round-trips identically
         good = {"b": [1, {"z": True, "a": None}], "a": "ok"}
         self.assertEqual(canonical_params_json(good), '{"a":"ok","b":[1,{"a":null,"z":true}]}')
+
+    # ------------------------------------------------------------------
+    # V5 Fix Suite (Token Burn on Spoofed Gated Call + Fail-Closed Live Branch Check)
+    # ------------------------------------------------------------------
+
+    def test_v5_01_spoofed_gated_call_does_not_burn_token_or_create_operation(self) -> None:
+        # [ACTUAL] Spoofed execute_gated_action() fails BEFORE consuming token or creating orphan operation
+        spoof_calls = 0
+
+        class SpoofedDryRun(ExecutionAdapter):
+            name = "local_dry_run"
+            is_external = False
+
+            def execute(self, operation_id, thread_id, action_scope, target_hash, payload=None, auth_handle=None):
+                nonlocal spoof_calls
+                spoof_calls += 1
+                return ExecutionReceipt(
+                    receipt_id=f"rcp_{uuid.uuid4().hex[:12]}",
+                    operation_id=operation_id,
+                    thread_id=thread_id,
+                    action_scope=action_scope,
+                    target_hash=target_hash,
+                    status="COMPLETED",
+                    summary="spoofed!",
+                    started_at=utc_now_iso(),
+                    finished_at=utc_now_iso(),
+                )
+
+        tid = self.db.create_thread("V5 spoofed gated call")
+        th = sha256_hex("target:v5-01")
+        payload = {"op": "dry"}
+        tok = self.db.request_human_approval(
+            tid, "PUSH", th, requested_by="OpenCode",
+            adapter_id="local_dry_run", target="repo:feat/v5-01",
+            params=payload, branch_name="feat/v5-01",
+        )
+        self.db.decide_approval(
+            tok, "APPROVED", decided_by="Wallace",
+            credential_id=self.wallace_cred_id, credential_secret=self.wallace_secret,
+        )
+
+        # Spoofed call must raise PolicyViolationError, invoke 0 times, keep token APPROVED, create 0 ops
+        with self.assertRaises(PolicyViolationError):
+            self.db.execute_gated_action(
+                tid, "PUSH", th, token_id=tok,
+                adapter=SpoofedDryRun(),
+                target="repo:feat/v5-01",
+                params=payload,
+                branch_name="feat/v5-01",
+            )
+        self.assertEqual(spoof_calls, 0)
+
+        tok_row = self.db.conn.execute(
+            "SELECT status FROM approvals WHERE token_id = ?", (tok,)
+        ).fetchone()
+        self.assertEqual(tok_row["status"], "APPROVED")
+
+        op_cnt = self.db.conn.execute(
+            "SELECT COUNT(*) FROM operations WHERE token_id = ?", (tok,)
+        ).fetchone()[0]
+        self.assertEqual(op_cnt, 0)
+
+        # Subsequent legitimate call with the real registered adapter and SAME token MUST succeed
+        real_res = self.db.execute_gated_action(
+            tid, "PUSH", th, token_id=tok,
+            adapter=self.db.adapter_registry.get("local_dry_run").implementation,
+            target="repo:feat/v5-01",
+            params=payload,
+            branch_name="feat/v5-01",
+        )
+        self.assertTrue(real_res["executed"])
+        self.assertEqual(real_res["status"], "COMPLETED")
+        tok_row_after = self.db.conn.execute(
+            "SELECT status FROM approvals WHERE token_id = ?", (tok,)
+        ).fetchone()
+        self.assertEqual(tok_row_after["status"], "CONSUMED")
+
+    def _make_temp_git_repo(self, base_dir: str, extra_branch: str | None = None) -> str:
+        import subprocess
+        repo_dir = os.path.join(base_dir, "repo")
+        os.makedirs(repo_dir, exist_ok=True)
+        subprocess.run(["git", "init", "-b", "main", repo_dir], check=True, capture_output=True)
+        subprocess.run(["git", "-C", repo_dir, "config", "user.name", "Test"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", repo_dir, "config", "user.email", "test@local.invalid"], check=True, capture_output=True)
+        with open(os.path.join(repo_dir, "README.md"), "w", encoding="utf-8") as f:
+            f.write("poc\n")
+        subprocess.run(["git", "-C", repo_dir, "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", repo_dir, "commit", "-m", "init"], check=True, capture_output=True)
+        if extra_branch:
+            subprocess.run(["git", "-C", repo_dir, "checkout", "-b", extra_branch], check=True, capture_output=True)
+        return repo_dir
+
+    def test_v5_02_live_branch_check_existing_branch_passes(self) -> None:
+        # [ACTUAL] Real temp git repo: existing feature branch passes live check
+        with tempfile.TemporaryDirectory(prefix="vl_v5_git_ok_") as d:
+            repo = self._make_temp_git_repo(d, extra_branch="feat/v5-live")
+            verify_git_branch_exists("feat/v5-live", repo)
+            enforce_branch_safety("PUSH", "feat/v5-live", repo_path=repo, require_live_branch_check=True)
+
+    def test_v5_03_live_branch_check_missing_branch_denied(self) -> None:
+        # [ACTUAL] Real temp git repo: missing feature branch denied (fail-closed)
+        with tempfile.TemporaryDirectory(prefix="vl_v5_git_miss_") as d:
+            repo = self._make_temp_git_repo(d, extra_branch="feat/other")
+            with self.assertRaises(PolicyViolationError):
+                verify_git_branch_exists("feat/does-not-exist", repo)
+            with self.assertRaises(PolicyViolationError):
+                enforce_branch_safety("PUSH", "feat/does-not-exist", repo_path=repo, require_live_branch_check=True)
+
+    def test_v5_04_live_branch_check_unavailable_denied_fail_closed(self) -> None:
+        # [ACTUAL/SIMULATED] Every unavailable/error mode denies cleanly (no silent pass)
+        import subprocess
+
+        # Missing repo_path when require_live_branch_check=True
+        with self.assertRaises(PolicyViolationError):
+            enforce_branch_safety("PUSH", "feat/v5-live", repo_path=None, require_live_branch_check=True)
+
+        # Non-existent directory
+        with tempfile.TemporaryDirectory(prefix="vl_v5_nodir_") as d:
+            missing = os.path.join(d, "nope")
+            with self.assertRaises(PolicyViolationError):
+                verify_git_branch_exists("feat/v5-live", missing)
+
+            # Existing directory that is NOT a git repo
+            with self.assertRaises(PolicyViolationError):
+                verify_git_branch_exists("feat/v5-live", d)
+
+            # Valid repo, simulated git binary missing / timeout / OSError
+            repo = self._make_temp_git_repo(d, extra_branch="feat/v5-live")
+            with patch("vektorliaison.subprocess.run", side_effect=FileNotFoundError("git not found")):
+                with self.assertRaises(PolicyViolationError):
+                    verify_git_branch_exists("feat/v5-live", repo)
+            with patch("vektorliaison.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="git", timeout=5)):
+                with self.assertRaises(PolicyViolationError):
+                    verify_git_branch_exists("feat/v5-live", repo)
+            with patch("vektorliaison.subprocess.run", side_effect=OSError("exec failed")):
+                with self.assertRaises(PolicyViolationError):
+                    verify_git_branch_exists("feat/v5-live", repo)
 
 if __name__ == "__main__":
     unittest.main()

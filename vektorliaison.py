@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -296,8 +297,94 @@ canonical_params_hash = compute_params_hash
 _INVALID_BRANCH_CHARS = re.compile(r"[\s~^:?*\[\\]")
 
 
-def enforce_branch_safety(action_type: str, branch_name: str | None) -> None:
-    """Enforce strict branch-only safety for ALL mutating repository actions (no synthesis)."""
+def _safe_git_env() -> dict[str, str]:
+    """Minimal sanitized environment for subprocess git invocations (no env injection)."""
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LC_ALL": "C",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
+def verify_git_branch_exists(
+    branch_name: str,
+    repo_path: str | os.PathLike[str] | None,
+    *,
+    timeout_seconds: float = 5.0,
+) -> None:
+    """Fail-closed live local Git branch existence check (refs/heads/<branch>).
+
+    Limitation: verifies local refs/heads/<branch> in repo_path only;
+    remote-vs-local branch freshness is NOT checked (zero external network calls).
+    """
+    if repo_path is None or not isinstance(repo_path, (str, os.PathLike)):
+        raise PolicyViolationError(
+            "Branch-only safety violation: repo_path is required for live Git branch verification."
+        )
+    repo_str = str(repo_path)
+    if not repo_str or not os.path.isdir(repo_str):
+        raise PolicyViolationError(
+            f"Branch-only safety violation: repo_path is missing or not a directory: {repo_str!r}."
+        )
+    if not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0:
+        raise PolicyViolationError("Branch-only safety violation: invalid git verification timeout.")
+    if not isinstance(branch_name, str) or not branch_name:
+        raise PolicyViolationError("Branch-only safety violation: branch_name must be a non-empty string.")
+
+    env = _safe_git_env()
+    try:
+        repo_chk = subprocess.run(
+            ["git", "-C", repo_str, "rev-parse", "--is-inside-work-tree"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            env=env,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired, subprocess.SubprocessError) as exc:
+        raise PolicyViolationError(
+            f"Branch-only safety violation: git repo check unavailable/failed ({type(exc).__name__}: {exc})."
+        ) from exc
+
+    if repo_chk.returncode != 0 or repo_chk.stdout.strip() != "true":
+        raise PolicyViolationError(
+            f"Branch-only safety violation: {repo_str!r} is not a valid Git work tree."
+        )
+
+    try:
+        ref_chk = subprocess.run(
+            ["git", "-C", repo_str, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            env=env,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired, subprocess.SubprocessError) as exc:
+        raise PolicyViolationError(
+            f"Branch-only safety violation: git branch existence check unavailable/failed ({type(exc).__name__}: {exc})."
+        ) from exc
+
+    if ref_chk.returncode != 0 or not ref_chk.stdout.strip():
+        raise PolicyViolationError(
+            f"Branch-only safety violation: branch {branch_name!r} does not exist in repo {repo_str!r}."
+        )
+
+
+def enforce_branch_safety(
+    action_type: str,
+    branch_name: str | None,
+    *,
+    repo_path: str | os.PathLike[str] | None = None,
+    require_live_branch_check: bool = False,
+    git_timeout_seconds: float = 5.0,
+) -> None:
+    """Enforce strict branch-only safety for ALL mutating repository actions (no synthesis).
+
+    Syntax validation always runs. When require_live_branch_check=True or repo_path is provided,
+    also runs fail-closed local Git branch existence verification via verify_git_branch_exists().
+    Remaining limitation: remote-vs-local branch freshness is NOT checked (offline local POC).
+    """
     policy = ACTION_POLICY.get(action_type)
     if policy is None:
         raise EnvelopeValidationError(f"Unknown or ambiguous action_type: {action_type!r}")
@@ -320,7 +407,7 @@ def enforce_branch_safety(action_type: str, branch_name: str | None) -> None:
         raise PolicyViolationError(
             f"Branch-only safety violation: {action_type} cannot target protected branch {branch_name!r}."
         )
-    # Check against Git ref format rules (live Git branch existence check is NOT IMPLEMENTED)
+    # Check against Git ref format rules (live local existence check runs below when repo_path/flag set)
     if (
         normalized == "@"
         or ".." in normalized
@@ -340,6 +427,8 @@ def enforce_branch_safety(action_type: str, branch_name: str | None) -> None:
             raise PolicyViolationError(
                 f"Branch-only safety violation: invalid Git branch component {component!r} in {branch_name!r}."
             )
+    if require_live_branch_check or repo_path is not None:
+        verify_git_branch_exists(branch_name, repo_path, timeout_seconds=git_timeout_seconds)
 
 
 def _validate_id(value: Any, field_name: str) -> str:
@@ -2097,15 +2186,39 @@ class VektorLiaisonDB:
         params_hash: str | None = None,
         branch_name: str | None = None,
         operation_id: str | None = None,
+        repo_path: str | os.PathLike[str] | None = None,
+        require_live_branch_check: bool = False,
     ) -> dict[str, Any]:
-        """Authorize via single-use Wallace-authenticated token, then execute with sealed handle."""
-        exec_adapter = adapter if adapter is not None else self.adapter_registry.get("local_dry_run").implementation
+        """Validate trusted adapter identity/externality & branch safety BEFORE consuming approval token."""
+        if adapter is None:
+            registered = self.adapter_registry.get("local_dry_run")
+        else:
+            if not isinstance(adapter, ExecutionAdapter):
+                raise PolicyViolationError("Adapter must implement ExecutionAdapter.")
+            try:
+                registered = self.adapter_registry.resolve_and_verify(adapter.name, adapter=adapter)
+            except ExecutionError as exc:
+                raise PolicyViolationError(str(exc)) from exc
+
+        if registered.is_external and not allow_external:
+            raise PolicyViolationError(
+                f"External adapter {registered.adapter_id!r} rejected: allow_external=False."
+            )
+
+        if require_live_branch_check or repo_path is not None:
+            enforce_branch_safety(
+                action_scope,
+                branch_name,
+                repo_path=repo_path,
+                require_live_branch_check=require_live_branch_check,
+            )
+
         auth = self.authorize_execution(
             thread_id=thread_id,
             action_scope=action_scope,
             target_hash=target_hash,
             token_id=token_id,
-            adapter_id=exec_adapter.name,
+            adapter_id=registered.adapter_id,
             target=target,
             params=params,
             params_hash=params_hash,
@@ -2114,7 +2227,7 @@ class VektorLiaisonDB:
         )
         res = self.execute_authorized_operation(
             auth["operation_id"],
-            exec_adapter,
+            registered.implementation,
             payload=params,
             allow_external=allow_external,
             auth_handle=auth["auth_handle"],

@@ -1,48 +1,30 @@
-# VektùrLiaison v3 → v4 Focused Security Remediation Report
+# VektùrLiaison v4 → v5 Fix Report (Token Burn + Fail-Closed Live Branch Check)
 
-- **Branch:** `fix/security-remediation-v4` (branched from `683f460e382c36c0b7d0c58289db1b8debca4d51`)
-- **Security Status:** **HOLD** (local POC remediation only; release, merge, deployment, and production credentials are **NOT** authorized)
-- **Reviewer:** Big Chat (independent) for Wallace Thomas
-- **Runtime:** Python 3.11.2 stdlib only, SQLite WAL mode, `$0.00` free-only, zero external network calls, zero GitHub changes
-
-## Pre-Fix Defect Reproduction (Baseline `683f460`)
-
-```text
-[REPRO P1-01] branch='feat/.hidden': vl=ACCEPTED, git_rc=128
-[REPRO P1-01] branch='.hidden': vl=ACCEPTED, git_rc=128
-[REPRO P1-01] branch='feat/foo.lock/bar': vl=ACCEPTED, git_rc=128
-[REPRO P1-01] branch='@': vl=ACCEPTED, git_rc=0
-[REPRO P2] {1: 'numeric-key'} -> ACCEPTED as '{"1":"numeric-key"}'
-[REPRO P2] {'nested': {2: 'x'}} -> ACCEPTED as '{"nested":{"2":"x"}}'
-[REPRO P2] {True: 'x'} -> ACCEPTED as '{"true":"x"}'
-[REPRO P1-05] SpoofAdapter(name='local_dry_run', is_external=False) called=1, status=COMPLETED
-[REPRO P1-03] post-COMMIT pre-adapter expiry check present? False
-```
+- **Branch:** `fix/v5-token-burn-and-branch-existence`
+- **Local Base Commit:** `a11ec58` (exact contents of `VektorLiaison-v1-POC-remediated-v4.zip`, SHA-256 `85613a0ceaa7ffc1f977d3f6afb4ada70121f71322d73310486fb9c264b8ae21`, prior v4 commit `07d64d93de7a184e561d89ed1c13ab2093e28087`)
+- **GitHub Base `main` `ea41d5ba`:** `UNKNOWN` / unreachable (private repo, no `gh` CLI or GitHub token on sandbox VM)
+- **GitHub Push Status:** **BLOCKED** — no `gh` CLI or GitHub push credentials available in this sandbox environment.
+- **Security Status:** **HOLD** (NO merge to main, deploy, release, or sale)
 
 ## Fixes Implemented
 
-| ID | Defect | Fix | Files / Functions Changed | Evidence Status |
+| # | Requirement | Fix | Files / Functions Changed | Evidence |
 |---|---|---|---|---|
-| **P1-03** | Handle expiry not rechecked after DB `COMMIT` and before adapter call | Kept in-TX check + added post-`COMMIT` real wall-clock `utc_now() >= expires_dt` check immediately before `registered.implementation.execute(...)`; marks op/thread `FAILED` and logs `EXECUTION_EXPIRED` with 0 adapter calls | `vektorliaison.py` (`execute_authorized_operation`) | `VERIFIED` (`ACTUAL`) |
-| **P1-05** | Spoofed adapter with matching `.name` and caller-supplied `.is_external` trusted | Added `RegisteredAdapter` + `TrustedAdapterRegistry` binding `adapter_id -> (implementation, is_external)` with exact identity check (`adapter is entry.implementation`); updated `execute_gated_action()` to resolve default `local_dry_run` from registry | `vektorliaison.py` (`RegisteredAdapter`, `TrustedAdapterRegistry`, `build_default_adapter_registry`, `VektorLiaisonDB.__init__`, `execute_authorized_operation`, `execute_gated_action`) | `VERIFIED` (`ACTUAL`) |
-| **P1-01** | Missing `.`-prefix, `.lock`-suffix component, and single `@` branch syntax checks | Rejects any path component starting with `.`, ending with `.lock`, empty components, and single `@`; cross-checked against `git check-ref-format --branch` | `vektorliaison.py` (`enforce_branch_safety`) | `VERIFIED` (`ACTUAL`) |
-| **P2** | Non-string JSON keys silently coerced by `json.dumps` | Added recursive `_validate_json_keys()` rejecting any dict key with `type(k) is not str` in nested `dict`/`list`/`tuple` structures | `vektorliaison.py` (`_validate_json_keys`, `canonical_params_json`) | `VERIFIED` (`ACTUAL`) |
+| 1 | **Token burn on spoofed gated call** | Moved `TrustedAdapterRegistry.resolve_and_verify()` (exact instance identity check) and `registered.is_external` / `allow_external` check **before** `authorize_execution()` in `execute_gated_action()`. Raises `PolicyViolationError`, invokes spoofed adapter 0 times, keeps token `APPROVED`, creates 0 `operations` rows, and allows the legitimate adapter to use that same token afterward. | `vektorliaison.py` (`execute_gated_action`), `test_adversarial.py` (`test_v2_13` fixture registers `fake_ext`; new `test_v5_01`) | `VERIFIED` (`ACTUAL`) |
+| 2 | **Fail-closed live branch-existence check** | Added `_safe_git_env()` and `verify_git_branch_exists(branch_name, repo_path, timeout_seconds=5.0)` using `subprocess.run` (`shell=False`, strict arg list, timeout, sanitized env). Integrated into `enforce_branch_safety()` (when `require_live_branch_check=True` or `repo_path is not None`) and optional passthrough on `execute_gated_action()`. Updated line 323 comment. | `vektorliaison.py` (`_safe_git_env`, `verify_git_branch_exists`, `enforce_branch_safety`, `execute_gated_action`), `test_adversarial.py` (`test_v5_02`, `test_v5_03`, `test_v5_04`) | `VERIFIED` (`ACTUAL` + `SIMULATED` error modes) |
 
 ## Test Execution Summary
 
 - **Command:** `python3 -m unittest -v`
-- **Result:** `Ran 70 tests in 8.325s` — **`OK`** (`0` failures, `0` errors, `0` skips)
-- **Baseline preserved:** All 65 prior tests retained (the 4 existing custom test adapters in `test_adversarial.py` were registered in `self.db.adapter_registry`; zero assertions weakened).
-- **New v4 adversarial tests (5):**
-  1. `test_v4_01_expiry_rechecked_immediately_before_adapter_call` (`ACTUAL`)
-  2. `test_v4_02_spoofed_adapter_same_name_rejected` (`ACTUAL`)
-  3. `test_v4_03_externality_derived_from_trusted_registry_not_adapter_attr` (`ACTUAL`)
-  4. `test_v4_04_git_branch_syntax_rejects_hidden_and_lock_components` (`ACTUAL`)
-  5. `test_v4_05_non_string_json_keys_rejected_recursively` (`ACTUAL`)
+- **Result:** `Ran 74 tests in 8.424s` — **`OK`** (`0` failures, `0` errors, `0` skips)
+- **Baseline preserved:** All 70 prior tests preserved (`test_v2_13` updated only to register `fake_ext` so it continues asserting `ApprovalError` on `token_id=None` with `allow_external=True`; zero assertions weakened).
+- **New v5 tests (4):**
+  1. `test_v5_01_spoofed_gated_call_does_not_burn_token_or_create_operation` (`ACTUAL`)
+  2. `test_v5_02_live_branch_check_existing_branch_passes` (`ACTUAL`)
+  3. `test_v5_03_live_branch_check_missing_branch_denied` (`ACTUAL`)
+  4. `test_v5_04_live_branch_check_unavailable_denied_fail_closed` (`ACTUAL` / `SIMULATED` subprocess failure modes)
 
-## Remaining Limitations & `NOT IMPLEMENTED` Items
+## Remaining Limitations & `NOT IMPLEMENTED`
 
-- `NOT IMPLEMENTED`: Live Git branch *existence* verification against a real Git repository.
-- `NOT IMPLEMENTED`: External production execution adapters (Git/GitHub/API calls).
-- `NOT IMPLEMENTED`: Multi-host/distributed consensus, HSM/KMS key custody, or WebAuthn human presence verification.
-- `ASSUMED`: Trusted single-host OS and Python runtime memory integrity.
+- **Remote-vs-local branch freshness:** `verify_git_branch_exists()` checks local `refs/heads/<branch>` in `repo_path` only; remote freshness verification (`ls-remote` / fetch) is `NOT IMPLEMENTED` (zero external network calls).
+- **GitHub base SHA `ea41d5ba`:** Could not be verified against `https://github.com/wallacethomas538-glitch/vektorliaison` from this offline sandbox (private repo / no GitHub auth). Patch and bundle are cleanly diffed against the v4 baseline (`VektorLiaison-v1-POC-remediated-v4.zip`).
