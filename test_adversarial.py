@@ -1649,5 +1649,83 @@ class TestAdversarialRemediation(unittest.TestCase):
                 with self.assertRaises(PolicyViolationError):
                     verify_git_branch_exists("feat/v5-live", repo)
 
+    # ------------------------------------------------------------------
+    # V6 LOW Fix Suite (Direct verify_git_branch_exists revspec denial + show-ref)
+    # ------------------------------------------------------------------
+
+    def test_v6_01_verify_git_branch_exists_rejects_revspec_suffixes(self) -> None:
+        # [ACTUAL] Real temp git repo with main, feat/x, two commits, and file f
+        import subprocess
+        with tempfile.TemporaryDirectory(prefix="vl_v6_revspec_") as d:
+            repo = os.path.join(d, "repo")
+            os.makedirs(repo, exist_ok=True)
+            subprocess.run(["git", "init", "-b", "main", repo], check=True, capture_output=True)
+            subprocess.run(["git", "-C", repo, "config", "user.name", "Test"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", repo, "config", "user.email", "test@local.invalid"], check=True, capture_output=True)
+            with open(os.path.join(repo, "f"), "w", encoding="utf-8") as fp:
+                fp.write("v1\n")
+            subprocess.run(["git", "-C", repo, "add", "f"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", repo, "commit", "-m", "c1"], check=True, capture_output=True)
+            with open(os.path.join(repo, "f"), "w", encoding="utf-8") as fp:
+                fp.write("v2\n")
+            subprocess.run(["git", "-C", repo, "add", "f"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", repo, "commit", "-m", "c2"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", repo, "checkout", "-b", "feat/x"], check=True, capture_output=True)
+
+            # All revspec suffixes on main AND feat/x MUST be denied by syntax + show-ref
+            revspecs = [
+                "main@{0}",
+                "main^{tree}",
+                "main~1",
+                "main:./f",
+                "feat/x@{0}",
+                "feat/x^{tree}",
+                "feat/x~1",
+                "feat/x:./f",
+                "feat/.hidden",
+                "feat/foo.lock/bar",
+                "@",
+                "",
+                " feat/x",
+                "feat/x ",
+                None,
+            ]
+            for bad in revspecs:
+                with self.assertRaises(PolicyViolationError, msg=f"Should reject {bad!r}"):
+                    verify_git_branch_exists(bad, repo)  # type: ignore[arg-type]
+
+            # Valid existing feature branch passes
+            verify_git_branch_exists("feat/x", repo)
+
+            # Missing valid-syntax feature branch denied
+            with self.assertRaises(PolicyViolationError):
+                verify_git_branch_exists("feat/missing", repo)
+
+    def test_v6_02_verify_git_branch_exists_uses_show_ref_and_fails_closed(self) -> None:
+        # [ACTUAL/SIMULATED] Verify exact-ref show-ref command and fail-closed on empty output / errors
+        import subprocess
+        with tempfile.TemporaryDirectory(prefix="vl_v6_showref_") as d:
+            repo = self._make_temp_git_repo(d, extra_branch="feat/v6-ok")
+            calls: list[list[str]] = []
+            real_run = subprocess.run
+
+            def spy_run(cmd, *args, **kwargs):
+                calls.append(list(cmd))
+                return real_run(cmd, *args, **kwargs)
+
+            with patch("vektorliaison.subprocess.run", side_effect=spy_run):
+                verify_git_branch_exists("feat/v6-ok", repo)
+            self.assertTrue(
+                any("show-ref" in c and "--verify" in c and "--hash" in c for c in calls),
+                f"Expected git show-ref --verify --hash in {calls}",
+            )
+
+            # Empty hash output fails closed
+            empty_proc = subprocess.CompletedProcess(args=["git"], returncode=0, stdout="", stderr="")
+            true_proc = subprocess.CompletedProcess(args=["git"], returncode=0, stdout="true\n", stderr="")
+            with patch("vektorliaison.subprocess.run", side_effect=[true_proc, empty_proc]):
+                with self.assertRaises(PolicyViolationError):
+                    verify_git_branch_exists("feat/v6-ok", repo)
+
 if __name__ == "__main__":
     unittest.main()

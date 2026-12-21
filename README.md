@@ -1,6 +1,6 @@
-# VektùrLiaison v1 POC (Security Remediated v5 — HOLD)
+# VektùrLiaison v1 POC (Security Remediated v6 — HOLD)
 
-Standalone, local, Python stdlib-only proof of concept for the **VektùrLiaison** multi-agent governance bus (SQLite WAL mode, `$0.00` free-only cascade, hash-chained audit ledger, authenticated single-admin bootstrap, `TrustedAdapterRegistry` validated **before** token consumption, strict payload-bound execution handles with pre-invocation expiry recheck, recursive JSON key validation, and fail-closed Git branch syntax + live local existence checking).
+Standalone, local, Python stdlib-only proof of concept for the **VektùrLiaison** multi-agent governance bus (SQLite WAL mode, `$0.00` free-only cascade, hash-chained audit ledger, authenticated single-admin bootstrap, `TrustedAdapterRegistry` validated before token consumption, strict payload-bound execution handles with pre-invocation expiry recheck, recursive JSON key validation, and defense-in-depth exact-ref Git branch validation).
 
 > **Status: `HOLD`** — For local review and adversarial testing only. Not authorized for merge, release, deployment, sale, or production credentials.
 
@@ -8,10 +8,7 @@ Standalone, local, Python stdlib-only proof of concept for the **VektùrLiaison*
 ```bash
 python3 -m unittest -v
 ```
-All 74 tests pass using Python 3.11+ stdlib only (no pip dependencies, no network calls).
+All 76 tests pass using Python 3.11+ stdlib only (no pip dependencies, no network calls).
 
 ## Live Local Git Branch Check
-```python
-enforce_branch_safety("PUSH", "feat/my-branch", repo_path="/path/to/repo", require_live_branch_check=True)
-```
-Checks local `refs/heads/<branch>` via sanitized `subprocess.run(..., shell=False, timeout=5.0)` and fails closed (`PolicyViolationError`) if the branch is missing, `repo_path` is invalid/non-git, or `git` is unavailable/errors/times out. Remote-vs-local branch freshness is `NOT IMPLEMENTED`.
+`verify_git_branch_exists(branch_name, repo_path)` validates strict Git branch syntax via `_validate_git_branch_syntax()` (rejecting all revspec suffixes) and checks exact-ref existence with `git show-ref --verify --hash refs/heads/<branch>`, failing closed with `PolicyViolationError`. Remote-vs-local branch freshness is `NOT IMPLEMENTED`.

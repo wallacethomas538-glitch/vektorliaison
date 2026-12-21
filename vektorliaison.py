@@ -306,17 +306,58 @@ def _safe_git_env() -> dict[str, str]:
     }
 
 
+def _validate_git_branch_syntax(branch_name: str | None) -> str:
+    """Validate strict Git-compatible branch name syntax (rejects revspecs and unsafe refs)."""
+    if not isinstance(branch_name, str) or not branch_name.strip():
+        raise PolicyViolationError(
+            "Branch-only safety violation: branch_name must be a non-empty string."
+        )
+    if _CTRL_RE.search(branch_name):
+        raise PolicyViolationError(
+            f"Branch-only safety violation: control characters forbidden in branch {branch_name!r}."
+        )
+    if branch_name != branch_name.strip():
+        raise PolicyViolationError(
+            f"Branch-only safety violation: leading/trailing whitespace forbidden in branch {branch_name!r}."
+        )
+    normalized = normalize_branch(branch_name)
+    if (
+        not normalized
+        or normalized == "@"
+        or ".." in normalized
+        or "@{" in normalized
+        or "//" in normalized
+        or normalized.startswith("-")
+        or normalized.startswith("/")
+        or normalized.endswith("/")
+        or normalized.endswith(".")
+        or _INVALID_BRANCH_CHARS.search(normalized)
+    ):
+        raise PolicyViolationError(
+            f"Branch-only safety violation: invalid Git branch syntax {branch_name!r}."
+        )
+    for component in normalized.split("/"):
+        if not component or component.startswith(".") or component.endswith(".lock"):
+            raise PolicyViolationError(
+                f"Branch-only safety violation: invalid Git branch component {component!r} in {branch_name!r}."
+            )
+    return normalized
+
+
 def verify_git_branch_exists(
     branch_name: str,
     repo_path: str | os.PathLike[str] | None,
     *,
     timeout_seconds: float = 5.0,
 ) -> None:
-    """Fail-closed live local Git branch existence check (refs/heads/<branch>).
+    """Fail-closed exact-ref local Git branch existence check (refs/heads/<branch>).
 
+    Defense in depth: validates strict Git branch syntax BEFORE calling
+    `git show-ref --verify --hash refs/heads/<branch>` (never `rev-parse`, which evaluates revspecs).
     Limitation: verifies local refs/heads/<branch> in repo_path only;
     remote-vs-local branch freshness is NOT checked (zero external network calls).
     """
+    _validate_git_branch_syntax(branch_name)
     if repo_path is None or not isinstance(repo_path, (str, os.PathLike)):
         raise PolicyViolationError(
             "Branch-only safety violation: repo_path is required for live Git branch verification."
@@ -328,8 +369,6 @@ def verify_git_branch_exists(
         )
     if not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0:
         raise PolicyViolationError("Branch-only safety violation: invalid git verification timeout.")
-    if not isinstance(branch_name, str) or not branch_name:
-        raise PolicyViolationError("Branch-only safety violation: branch_name must be a non-empty string.")
 
     env = _safe_git_env()
     try:
@@ -353,7 +392,7 @@ def verify_git_branch_exists(
 
     try:
         ref_chk = subprocess.run(
-            ["git", "-C", repo_str, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+            ["git", "-C", repo_str, "show-ref", "--verify", "--hash", f"refs/heads/{branch_name}"],
             shell=False,
             capture_output=True,
             text=True,
@@ -390,43 +429,11 @@ def enforce_branch_safety(
         raise EnvelopeValidationError(f"Unknown or ambiguous action_type: {action_type!r}")
     if not policy["mutating_repo"]:
         return
-    if not isinstance(branch_name, str) or not branch_name.strip():
-        raise PolicyViolationError(
-            f"Branch-only safety violation: {action_type} requires an explicit feature branch."
-        )
-    if _CTRL_RE.search(branch_name):
-        raise PolicyViolationError(
-            f"Branch-only safety violation: control characters forbidden in branch {branch_name!r}."
-        )
-    if branch_name != branch_name.strip():
-        raise PolicyViolationError(
-            f"Branch-only safety violation: leading/trailing whitespace forbidden in branch {branch_name!r}."
-        )
-    normalized = normalize_branch(branch_name)
-    if not normalized or normalized in PROTECTED_BRANCHES:
+    normalized = _validate_git_branch_syntax(branch_name)
+    if normalized in PROTECTED_BRANCHES:
         raise PolicyViolationError(
             f"Branch-only safety violation: {action_type} cannot target protected branch {branch_name!r}."
         )
-    # Check against Git ref format rules (live local existence check runs below when repo_path/flag set)
-    if (
-        normalized == "@"
-        or ".." in normalized
-        or "@{" in normalized
-        or "//" in normalized
-        or normalized.startswith("-")
-        or normalized.startswith("/")
-        or normalized.endswith("/")
-        or normalized.endswith(".")
-        or _INVALID_BRANCH_CHARS.search(normalized)
-    ):
-        raise PolicyViolationError(
-            f"Branch-only safety violation: invalid Git branch syntax {branch_name!r}."
-        )
-    for component in normalized.split("/"):
-        if not component or component.startswith(".") or component.endswith(".lock"):
-            raise PolicyViolationError(
-                f"Branch-only safety violation: invalid Git branch component {component!r} in {branch_name!r}."
-            )
     if require_live_branch_check or repo_path is not None:
         verify_git_branch_exists(branch_name, repo_path, timeout_seconds=git_timeout_seconds)
 
